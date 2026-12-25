@@ -93,6 +93,7 @@ const STORAGE_KEY = "ledger:transactions";
 const RATES_KEY = "ledger:manualRates";
 const QUICKPICKS_KEY = "ledger:quickPicks";
 const MERCHANT_CATEGORIES_KEY = "ledger:merchantCategories";
+const GOALS_KEY = "ledger:goals";
 
 // ---------- tiny inline icons ----------
 const Icon = ({ children, size = 14, style }) => (
@@ -120,6 +121,7 @@ const I = {
   Folder: (p) => <Icon {...p}>▣</Icon>,
   Chart: (p) => <Icon {...p}>📊</Icon>,
   Calendar: (p) => <Icon {...p}>📅</Icon>,
+  Target: (p) => <Icon {...p}>◎</Icon>,
 };
 
 const CATEGORY_PALETTE = [
@@ -981,6 +983,7 @@ function Sidebar({ page, setPage }) {
   const items = [
     { id: "summary", label: "Summary", icon: <I.Chart size={14} /> },
     { id: "dashboard", label: "Dashboard", icon: <I.Grid size={14} /> },
+    { id: "goals", label: "Goals", icon: <I.Target size={14} /> },
     { id: "cards", label: "Cards", icon: <I.Card size={14} /> },
     { id: "projects", label: "Projects", icon: <I.Folder size={14} /> },
     { id: "rewards", label: "Rewards", icon: <I.Star size={14} /> },
@@ -1619,6 +1622,220 @@ function SummaryPage({ transactions, allCategories, rateOverrides, goToCategory,
 }
 
 // ---------- main app ----------
+// ---------- savings goals ----------
+const EMPTY_PLAN = { income: "", fixed: "", apy: "", paychecks: 26 };
+const PAY_FREQUENCIES = [
+  { value: 52, label: "Every week" }, { value: 26, label: "Every 2 weeks" },
+  { value: 24, label: "Twice a month" }, { value: 12, label: "Once a month" },
+];
+
+function toNumber(v) {
+  const n = parseFloat(String(v == null ? "" : v).replace(/[$,%\s]/g, ""));
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function addMonthsISO(months, from = new Date()) {
+  const lastDay = new Date(from.getFullYear(), from.getMonth() + months + 1, 0).getDate();
+  return formatISO(new Date(from.getFullYear(), from.getMonth() + months, Math.min(from.getDate(), lastDay)));
+}
+
+// Whole monthly deposits left before the target date (never less than one).
+function monthsUntil(iso, from = new Date()) {
+  const [y, m] = iso.split("-").map(Number);
+  return Math.max(1, (y - from.getFullYear()) * 12 + (m - 1 - from.getMonth()));
+}
+
+// Monthly deposit needed to reach `target`, with one deposit at the end of each month.
+// APY already includes compounding, so the monthly rate is the 12th root, not APY / 12.
+function savingsPlan(target, saved, months, apyPercent) {
+  const r = Math.pow(1 + apyPercent / 100, 1 / 12) - 1;
+  const growth = Math.pow(1 + r, months);
+  const needed = target - saved * growth;
+  const raw = needed <= 0 ? 0 : r > 0 ? (needed * r) / (growth - 1) : needed / months;
+  const monthly = Math.max(0, Math.ceil(raw * 100 - 1e-6) / 100);
+  const deposits = monthly * months;
+  const finalBalance = saved * growth + (r > 0 ? (monthly * (growth - 1)) / r : deposits);
+  return { monthly, interest: Math.max(0, finalBalance - saved - deposits) };
+}
+
+function goalStatus(goal, plan) {
+  const done = goal.saved >= goal.target;
+  const overdue = !done && goal.date < formatISO(new Date());
+  const months = monthsUntil(goal.date);
+  const calc = done ? { monthly: 0, interest: 0 } : savingsPlan(goal.target, goal.saved, months, toNumber(plan.apy));
+  return { done, overdue, months, ...calc };
+}
+
+function planTotals(goals, plan) {
+  const goalsMonthly = goals.reduce((s, g) => s + goalStatus(g, plan).monthly, 0);
+  const income = toNumber(plan.income);
+  const fixed = toNumber(plan.fixed);
+  return {
+    income, fixed, goalsMonthly, left: income - fixed - goalsMonthly,
+    totalSaved: goals.reduce((s, g) => s + g.saved, 0),
+    perPaycheck: (goalsMonthly * 12) / (plan.paychecks || 26),
+  };
+}
+
+function GoalForm({ initial, plan, onSave, onCancel }) {
+  const [name, setName] = useState(initial ? initial.name : "");
+  const [target, setTarget] = useState(initial ? String(initial.target) : "");
+  const [saved, setSaved] = useState(initial ? String(initial.saved) : "");
+  const [account, setAccount] = useState(initial ? initial.account || "" : "");
+  const [date, setDate] = useState(initial ? initial.date : addMonthsISO(6));
+  const targetNum = toNumber(target);
+  const savedNum = toNumber(saved);
+  const valid = name.trim() && targetNum > 0 && date;
+  const apy = toNumber(plan.apy);
+  const preview = targetNum > 0 && date ? savingsPlan(targetNum, savedNum, monthsUntil(date), apy) : null;
+
+  const submit = (e) => {
+    e.preventDefault();
+    if (!valid) return;
+    onSave({
+      id: initial ? initial.id : `goal-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      name: name.trim(), target: targetNum, saved: savedNum, account: account.trim(), date,
+    });
+  };
+
+  return (
+    <form onSubmit={submit} style={{ background: "#F6F4EE", border: "1px solid #2F6F5E", borderRadius: 10, padding: 18, marginBottom: 18 }}>
+      <div className="serif" style={{ fontSize: 16, fontWeight: 700, marginBottom: 14 }}>{initial ? "Edit goal" : "New goal"}</div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 12 }}>
+        <Field label="What for"><input className="ledger-input" aria-label="Goal name" autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="Dog, couch, trip…" /></Field>
+        <Field label="Amount needed"><input className="ledger-input mono" aria-label="Amount needed" inputMode="decimal" value={target} onChange={(e) => setTarget(e.target.value)} placeholder="$1,200" /></Field>
+        <Field label="Saved already"><input className="ledger-input mono" aria-label="Saved already" inputMode="decimal" value={saved} onChange={(e) => setSaved(e.target.value)} placeholder="$0" /></Field>
+        <Field label="Savings account"><input className="ledger-input" aria-label="Savings account" value={account} onChange={(e) => setAccount(e.target.value)} placeholder="Optional" /></Field>
+        <Field label="Needed by"><input className="ledger-input" aria-label="Needed by" type="date" value={date} min={formatISO(new Date())} onChange={(e) => setDate(e.target.value)} /></Field>
+      </div>
+      <div style={{ fontSize: 11, color: "#7A7365", letterSpacing: 0.4, margin: "16px 0 6px" }}>OR SAVE OVER</div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        {[1, 3, 6, 12].map((m) => (
+          <button key={m} type="button" className={`chip ${date === addMonthsISO(m) ? "active" : ""}`} onClick={() => setDate(addMonthsISO(m))}>
+            {m} month{m === 1 ? "" : "s"}
+            {targetNum > 0 && <span className="mono">· {formatMoney(savingsPlan(targetNum, savedNum, m, apy).monthly)}/mo</span>}
+          </button>
+        ))}
+      </div>
+      {preview && (
+        <div data-testid="goal-preview" style={{ marginTop: 14, fontSize: 13 }}>
+          Set aside <strong className="mono">{formatMoney(preview.monthly)}</strong> a month
+          {preview.interest >= 0.01 && <span style={{ color: "#2F6F5E" }}> · about {formatMoney(preview.interest)} comes from interest</span>}
+        </div>
+      )}
+      <div style={{ display: "flex", gap: 10, marginTop: 16 }}>
+        <button type="submit" disabled={!valid} style={{ background: valid ? "#2F6F5E" : "#B0A99A", color: "#fff", border: "none", borderRadius: 8, padding: "10px 20px", fontWeight: 600, fontSize: 13, cursor: valid ? "pointer" : "default" }}>Save goal</button>
+        <button type="button" onClick={onCancel} className="chip">Cancel</button>
+      </div>
+    </form>
+  );
+}
+
+function GoalCard({ goal, plan, color, onEdit, onDelete, onAdjust }) {
+  const [amount, setAmount] = useState("");
+  const s = goalStatus(goal, plan);
+  const pct = Math.min(100, (goal.saved / goal.target) * 100);
+  const adjust = (sign) => {
+    const n = toNumber(amount);
+    if (!n) return;
+    onAdjust(goal.id, sign * n);
+    setAmount("");
+  };
+  return (
+    <div data-testid="goal-card" style={{ background: "#F6F4EE", border: "1px solid #C9C2B2", borderRadius: 10, padding: 18 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 10 }}>
+        <div style={{ minWidth: 0 }}>
+          <div className="serif" style={{ fontSize: 17, fontWeight: 700, overflowWrap: "anywhere" }}>{goal.name}</div>
+          <div style={{ fontSize: 12, color: "#7A7365", marginTop: 2 }}>{goal.account ? `${goal.account} · ` : ""}by {formatDateDisplay(goal.date)}</div>
+        </div>
+        <div style={{ display: "flex", gap: 6, alignItems: "flex-start" }}>
+          <button className="chip" onClick={() => onEdit(goal)}>Edit</button>
+          <button className="chip" aria-label={`Delete ${goal.name}`} onClick={() => onDelete(goal)}><I.X size={12} /></button>
+        </div>
+      </div>
+      <div className="mono" style={{ marginTop: 14, fontSize: 14 }}><strong>{formatMoney(goal.saved)}</strong> <span style={{ color: "#7A7365" }}>of {formatMoney(goal.target)}</span></div>
+      <div role="progressbar" aria-label={`${goal.name} progress`} aria-valuenow={Math.floor(pct)} aria-valuemin={0} aria-valuemax={100} style={{ height: 10, borderRadius: 5, background: "#DDD8CB", overflow: "hidden", margin: "8px 0 12px" }}>
+        <div style={{ width: `${pct}%`, height: "100%", background: color }} />
+      </div>
+      <div style={{ fontSize: 13, minHeight: 36 }}>
+        {s.done ? <span style={{ color: "#2F6F5E", fontWeight: 600 }}>Goal reached</span> : s.overdue ? (
+          <span style={{ color: "#A6432F" }}>Date has passed, {formatMoney(goal.target - goal.saved)} to go. Edit it to pick a new date.</span>
+        ) : (
+          <React.Fragment>
+            <strong className="mono">{formatMoney(s.monthly)}</strong> a month for {s.months} month{s.months === 1 ? "" : "s"}
+            {s.interest >= 0.01 && <div style={{ color: "#2F6F5E", fontSize: 12, marginTop: 3 }}>About {formatMoney(s.interest)} from interest</div>}
+          </React.Fragment>
+        )}
+      </div>
+      <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
+        <input className="ledger-input mono" aria-label={`Amount to add or take out of ${goal.name}`} inputMode="decimal" placeholder="$ amount" value={amount} onChange={(e) => setAmount(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") adjust(1); }} style={{ minWidth: 0 }} />
+        <button className="chip" onClick={() => adjust(1)}>Add</button>
+        <button className="chip" style={{ whiteSpace: "nowrap" }} onClick={() => adjust(-1)}>Take out</button>
+      </div>
+    </div>
+  );
+}
+
+function GoalsPage({ goals, plan, onChange }) {
+  const [editing, setEditing] = useState(null); // null | "new" | goal
+  const totals = planTotals(goals, plan);
+  const setPlan = (patch) => onChange(goals, { ...plan, ...patch });
+  const saveGoal = (goal) => {
+    onChange(goals.some((g) => g.id === goal.id) ? goals.map((g) => (g.id === goal.id ? goal : g)) : [...goals, goal], plan);
+    setEditing(null);
+  };
+  const deleteGoal = (goal) => {
+    if (!window.confirm(`Delete the goal "${goal.name}"?`)) return;
+    onChange(goals.filter((g) => g.id !== goal.id), plan);
+    if (editing && editing.id === goal.id) setEditing(null);
+  };
+  const adjustGoal = (id, delta) => onChange(goals.map((g) => (g.id === id ? { ...g, saved: Math.max(0, Math.round((g.saved + delta) * 100) / 100) } : g)), plan);
+  const loadExample = () => onChange([
+    { id: "example-dog", name: "Dog fund", target: 600, saved: 150, account: "Savings: Dog", date: addMonthsISO(6) },
+    { id: "example-couch", name: "New couch", target: 1200, saved: 0, account: "Savings: Big purchases", date: addMonthsISO(6) },
+    { id: "example-emergency", name: "Emergency savings", target: 3000, saved: 900, account: "Savings: Emergency", date: addMonthsISO(12) },
+  ], { income: "3600", fixed: "2100", apy: "4", paychecks: 26 });
+
+  return (
+    <div>
+      <div style={{ background: "#F6F4EE", border: "1px solid #C9C2B2", borderRadius: 10, padding: 18, marginBottom: 18 }}>
+        <div className="serif" style={{ fontSize: 16, fontWeight: 700, marginBottom: 14 }}>Monthly plan</div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 12 }}>
+          <Field label="Take-home pay / month"><input className="ledger-input mono" aria-label="Monthly take-home pay" inputMode="decimal" placeholder="$0" value={plan.income} onChange={(e) => setPlan({ income: e.target.value })} /></Field>
+          <Field label="Fixed expenses / month"><input className="ledger-input mono" aria-label="Monthly fixed expenses" inputMode="decimal" placeholder="$0" value={plan.fixed} onChange={(e) => setPlan({ fixed: e.target.value })} /></Field>
+          <Field label="Savings APY %"><input className="ledger-input mono" aria-label="Savings APY percent" inputMode="decimal" placeholder="e.g. 4" value={plan.apy} onChange={(e) => setPlan({ apy: e.target.value })} /></Field>
+          <Field label="Paid">
+            <select className="ledger-input" aria-label="Pay frequency" value={plan.paychecks} onChange={(e) => setPlan({ paychecks: Number(e.target.value) })}>
+              {PAY_FREQUENCIES.map((f) => <option key={f.value} value={f.value}>{f.label}</option>)}
+            </select>
+          </Field>
+        </div>
+        {totals.income > 0 && totals.left < 0 && (
+          <div style={{ marginTop: 14, fontSize: 13, color: "#A6432F" }}>This plan is {formatMoney(-totals.left)} a month over take-home pay. Give a goal more time or lower its amount.</div>
+        )}
+        <div style={{ fontSize: 12, color: "#7A7365", marginTop: 14 }}>Interest is an estimate that assumes the APY stays the same, before taxes. This page doesn't move money: set up the transfers at the bank.</div>
+      </div>
+
+      {editing && <GoalForm key={editing === "new" ? "new" : editing.id} initial={editing === "new" ? null : editing} plan={plan} onSave={saveGoal} onCancel={() => setEditing(null)} />}
+
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
+        <div className="serif" style={{ fontSize: 18, fontWeight: 700 }}>Goals</div>
+        {!editing && <button onClick={() => setEditing("new")} style={{ background: "#22303F", color: "#EDEBE3", border: "none", borderRadius: 8, padding: "10px 18px", fontWeight: 600, fontSize: 13, cursor: "pointer" }}>Add a goal</button>}
+      </div>
+      {goals.length === 0 ? (
+        <div style={{ border: "1px dashed #C9C2B2", borderRadius: 12, padding: "36px 24px", textAlign: "center", color: "#7A7365", fontSize: 14 }}>
+          <p style={{ margin: "0 0 14px" }}>No goals yet. Add one to see how much to set aside each month.</p>
+          {!plan.income && !plan.fixed && !plan.apy && <button className="chip" onClick={loadExample}>Try it with made-up numbers</button>}
+        </div>
+      ) : (
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 290px), 1fr))", gap: 14 }}>
+          {goals.map((g, i) => <GoalCard key={g.id} goal={g} plan={plan} color={CATEGORY_PALETTE[i % CATEGORY_PALETTE.length]} onEdit={setEditing} onDelete={deleteGoal} onAdjust={adjustGoal} />)}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function LedgerApp() {
   const [transactions, setTransactions] = useState([]);
   const [loaded, setLoaded] = useState(false);
@@ -1646,6 +1863,8 @@ function LedgerApp() {
   const [showBackToTop, setShowBackToTop] = useState(false);
   const [merchantCategories, setMerchantCategories] = useState({});
   const [rateOverrides, setRateOverrides] = useState({});
+  const [goals, setGoals] = useState([]);
+  const [plan, setPlan] = useState(EMPTY_PLAN);
   const fileInputRef = useRef(null);
   const backupFileInputRef = useRef(null);
   const cancelledRef = useRef(false);
@@ -1672,6 +1891,14 @@ function LedgerApp() {
         const rr = await storage.get(RATES_KEY);
         if (rr && rr.value) setRateOverrides(JSON.parse(rr.value));
       } catch (e) { /* none saved yet */ }
+      try {
+        const gs = await storage.get(GOALS_KEY);
+        if (gs && gs.value) {
+          const parsed = JSON.parse(gs.value);
+          setGoals(parsed.goals || []);
+          setPlan({ ...EMPTY_PLAN, ...(parsed.plan || {}) });
+        }
+      } catch (e) { /* none saved yet */ }
       setLoaded(true);
     })();
   }, []);
@@ -1690,6 +1917,16 @@ function LedgerApp() {
       setImportMsg({ type: "error", text: "Couldn't save changes. Your browser storage may be full or disabled." });
     }
   }, []);
+
+  const persistGoals = async (nextGoals, nextPlan) => {
+    setGoals(nextGoals);
+    setPlan(nextPlan);
+    try {
+      await storage.set(GOALS_KEY, JSON.stringify({ goals: nextGoals, plan: nextPlan }));
+    } catch (e) {
+      setImportMsg({ type: "error", text: "Couldn't save changes. Your browser storage may be full or disabled." });
+    }
+  };
 
   const persistQuickPicks = async (hidden, pinned) => {
     setQuickPickHidden(hidden);
@@ -2134,6 +2371,7 @@ function LedgerApp() {
       manualRates: localStorage.getItem(RATES_KEY),
       quickPicks: localStorage.getItem(QUICKPICKS_KEY),
       merchantCategories: localStorage.getItem(MERCHANT_CATEGORIES_KEY),
+      goals: localStorage.getItem(GOALS_KEY),
     };
     const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -2153,20 +2391,21 @@ function LedgerApp() {
       setImportMsg({ type: "error", text: "Couldn't read that file — make sure it's a .json backup exported from The Ledger." });
       return;
     }
-    if (!backup || typeof backup !== "object" || (!backup.transactions && !backup.manualRates && !backup.quickPicks && !backup.merchantCategories)) {
+    if (!backup || typeof backup !== "object" || (!backup.transactions && !backup.manualRates && !backup.quickPicks && !backup.merchantCategories && !backup.goals)) {
       setImportMsg({ type: "error", text: "That file doesn't look like a Ledger backup." });
       return;
     }
-    if (!window.confirm("Restoring this backup will replace all transactions, categories, and settings currently in this browser with the backup's data. This can't be undone. Continue?")) return;
+    if (!window.confirm("Restoring this backup will replace all transactions, categories, goals, and settings currently in this browser with the backup's data. This can't be undone. Continue?")) return;
     if (backup.transactions) localStorage.setItem(STORAGE_KEY, backup.transactions);
     if (backup.manualRates) localStorage.setItem(RATES_KEY, backup.manualRates);
     if (backup.quickPicks) localStorage.setItem(QUICKPICKS_KEY, backup.quickPicks);
     if (backup.merchantCategories) localStorage.setItem(MERCHANT_CATEGORIES_KEY, backup.merchantCategories);
+    if (backup.goals) localStorage.setItem(GOALS_KEY, backup.goals);
     window.location.reload();
   };
 
   const maxCategoryTotal = categoryChartData.length ? categoryChartData[0].total : 1;
-  const showInsights = loaded && transactions.length > 0 && page !== "summary";
+  const showInsights = loaded && transactions.length > 0 && page !== "summary" && page !== "goals";
 
   const singleCardName = page === "dashboard" && activeCards.size === 1 ? Array.from(activeCards)[0] : null;
 
@@ -2185,6 +2424,14 @@ function LedgerApp() {
       { icon: <I.Up size={16} />, label: "Payments & credits", value: formatMoney(summary.income), accent: "#6FCFAE", onClick: () => goToType("Payments & credits") },
       { icon: <I.Wallet size={16} />, label: "Net change", value: formatMoney(summary.net), accent: summary.net >= 0 ? "#6FCFAE" : "#E38A73" },
       { icon: <I.Tag size={16} />, label: "Transactions", value: summary.count.toLocaleString(), accent: "#C98A3E" },
+    ];
+  } else if (page === "goals") {
+    const t = planTotals(goals, plan);
+    headerStats = [
+      { icon: <I.Wallet size={16} />, label: "Left to spend / month", value: t.income > 0 ? formatMoney(t.left) : "—", accent: t.left >= 0 ? "#6FCFAE" : "#E38A73", big: true, sublabel: t.income > 0 ? "after fixed expenses and goals" : "add take-home pay below" },
+      { icon: <I.Target size={16} />, label: "Set aside / month", value: formatMoney(t.goalsMonthly), accent: "#C98A3E" },
+      { icon: <I.Calendar size={16} />, label: "Set aside / paycheck", value: formatMoney(t.perPaycheck), accent: "#C98A3E" },
+      { icon: <I.Up size={16} />, label: "Saved so far", value: formatMoney(t.totalSaved), accent: "#6FCFAE" },
     ];
   } else if (page === "summary") {
     const expensesAll = transactions.filter((t) => t.amount < 0);
@@ -2340,6 +2587,8 @@ function LedgerApp() {
             )}
             {!loaded ? (
               <div style={{ padding: 40, textAlign: "center", color: "#7A7365" }}>Loading your ledger…</div>
+            ) : page === "goals" ? (
+              <GoalsPage goals={goals} plan={plan} onChange={persistGoals} />
             ) : page === "summary" ? (
               <SummaryPage transactions={transactions} allCategories={allCategories} rateOverrides={rateOverrides} goToCategory={goToCategory} goToCard={goToCard} goToProject={goToProject} setPage={setPage} />
             ) : transactions.length === 0 && page === "dashboard" ? (
